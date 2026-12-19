@@ -35,13 +35,3 @@ Set the launch options of each game you want frame generation in to:
 ```
 
 The layer is lsfg-vk with small patches in [`layer/`](layer/): one fixes full-screen noise on Turnip, one adds the base FPS limiter, and one adds an optional frame timing log (the **Timing log** toggle writes `~/lsfg-vk-timing.log`).
-
-## Credits and license
-
-This is an unofficial community build, not affiliated with or endorsed by the lsfg-vk author.
-The bundled layer is built from [lsfg-vk](https://github.com/PancakeTAS/lsfg-vk) commit `8b0da26`
-(v2.0.0-dev by PancakeTAS), which was released under the GPL-3.0, so this project is GPL-3.0 as well (see `LICENSE`).
-Later official lsfg-vk releases use a different license and are neither included nor modified here;
-for the official project see [lsfg-vk.dev](https://lsfg-vk.dev).
-
-Lossless Scaling is a commercial product by THS; this project is not affiliated with it.

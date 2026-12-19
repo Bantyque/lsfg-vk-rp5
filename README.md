@@ -1,6 +1,6 @@
 # LSFG-VK RP5
 
-A simple [Decky Loader](https://decky.xyz) plugin that adds Lossless Scaling frame generation
+[Decky Loader](https://decky.xyz) plugin that adds Lossless Scaling frame generation
 ([lsfg-vk](https://github.com/PancakeTAS/lsfg-vk)) to the **Retroid Pocket 5**.
 The aarch64 Vulkan layer is bundled, so there is nothing to download or compile on the device.
 

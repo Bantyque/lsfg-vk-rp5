@@ -14,6 +14,8 @@ git clone "$LSFG_VK_REPO" "$work/lsfg-vk"
 cd "$work/lsfg-vk"
 git checkout "$LSFG_VK_COMMIT"
 git apply "$here/ubwc-storage.patch"
+git apply "$here/timing-log.patch"
+git apply "$here/base-fps-limit.patch"
 
 cmake -S . -B build -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \

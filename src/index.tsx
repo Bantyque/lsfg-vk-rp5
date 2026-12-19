@@ -17,27 +17,38 @@ type Settings = {
   performance_mode: boolean;
   fp16: boolean;
   base_fps: number;
+  timing_log: boolean;
 };
 type State = {
   installed: boolean;
   layer_available: boolean;
-  settings: Settings;
+  global: Settings;
+  profile: { enabled: boolean; settings: Settings } | null;
   dll: string | null;
 };
 type Result = { ok: boolean; detail: string };
 type Check = { label: string; ok: boolean; detail: string };
 
-const getState = callable<[], State>("get_state");
+const getState = callable<[appid: number | null], State>("get_state");
 const install = callable<[], Result>("install");
 const uninstall = callable<[], Result>("uninstall");
-const saveSettings = callable<[settings: Settings], Settings>("save_settings");
+const saveSettings = callable<[scope: string, appid: number | null, name: string, settings: Settings], Settings>(
+  "save_settings"
+);
+const setProfileEnabled = callable<[appid: number, name: string, enabled: boolean], boolean>(
+  "set_profile_enabled"
+);
 const diagnose = callable<[], Check[]>("diagnose");
 
 const LAUNCH = "~/lsfg %command%";
 // dropdown keys are strings: a numeric 0 can be treated as "nothing selected"
-const MULTIPLIERS = ["2", "3", "4"].map((m) => ({ data: m, label: `${m}×` }));
+const MULTIPLIERS = [
+  { data: "0", label: "Off" },
+  ...["2", "3", "4"].map((m) => ({ data: m, label: `${m}×` })),
+];
 const BASE_FPS = [
   { data: "0", label: "Off" },
+  { data: "15", label: "15" },
   { data: "20", label: "20" },
   { data: "25", label: "25" },
   { data: "30", label: "30" },
@@ -53,39 +64,71 @@ const copyText = async (text: string): Promise<boolean> => {
   }
 };
 
+const runningApp = (): { appid: number; name: string } | null => {
+  const app = (Router as any).MainRunningApp;
+  if (!app) return null;
+  return { appid: Number(app.appid), name: String(app.display_name ?? app.appid) };
+};
+
 function Content() {
+  const running = runningApp();
+  const appid = running ? running.appid : null;
   const [state, setState] = useState<State | null>(null);
   const [msg, setMsg] = useState("");
   const [checks, setChecks] = useState<Check[]>([]);
   const timer = useRef<number>(0);
 
-  const refresh = async () => setState(await getState());
+  const refresh = async () => setState(await getState(appid));
   useEffect(() => {
     refresh();
   }, []);
 
   if (!state) return <PanelSection title="LSFG-VK RP5">Loading…</PanelSection>;
-  const s = state.settings;
+
+  const perGame = !!(running && state.profile && state.profile.enabled);
+  const s: Settings = perGame ? (state.profile as { settings: Settings }).settings : state.global;
+  const on = s.multiplier > 0;
+  const out = on && s.base_fps > 0 ? s.base_fps * s.multiplier : 0;
+  const hint = out
+    ? `${s.base_fps} x ${s.multiplier} = ${out} FPS output` +
+      (out > 60 || 60 % out !== 0
+        ? ". Does not divide evenly into 60 Hz: expect judder (try 30x2, 20x3 or 15x4)."
+        : "")
+    : "";
 
   const change = (patch: Partial<Settings>) => {
     const next = { ...s, ...patch };
-    setState({ ...state, settings: next });
+    setState(
+      perGame
+        ? { ...state, profile: { enabled: true, settings: next } }
+        : { ...state, global: next }
+    );
     window.clearTimeout(timer.current);
     timer.current = window.setTimeout(async () => {
-      await saveSettings(next);
+      await saveSettings(perGame ? "game" : "global", appid, running ? running.name : "", next);
       setMsg("Saved. Applies on next game launch.");
     }, 400);
   };
 
-  const running = (Router as any).MainRunningApp;
+  const togglePerGame = async (v: boolean) => {
+    if (!running) return;
+    await setProfileEnabled(running.appid, running.name, v);
+    await refresh();
+    setMsg(
+      v
+        ? `Per-game profile on for "${running.name}"`
+        : `Per-game profile off: "${running.name}" uses the default settings`
+    );
+  };
+
   const setForRunning = () => {
     const api = (window as any).SteamClient?.Apps?.SetAppLaunchOptions;
     if (!running || !api) {
       setMsg("Start a game and open the plugin from its menu.");
       return;
     }
-    api(Number(running.appid), LAUNCH);
-    setMsg(`Launch options set for "${running.display_name}": ${LAUNCH}`);
+    api(running.appid, LAUNCH);
+    setMsg(`Launch options set for "${running.name}": ${LAUNCH}`);
   };
 
   return (
@@ -141,12 +184,25 @@ function Content() {
         </PanelSectionRow>
         <PanelSectionRow>
           <ButtonItem layout="below" disabled={!running} onClick={setForRunning}>
-            {running ? `Set for "${running.display_name}"` : "Set for running game"}
+            {running ? `Set for "${running.name}"` : "Set for running game"}
           </ButtonItem>
         </PanelSectionRow>
       </PanelSection>
 
-      <PanelSection title="Settings">
+      <PanelSection title={perGame && running ? `Settings: ${running.name}` : "Settings: default"}>
+        <PanelSectionRow>
+          <ToggleField
+            label="Use per-game profile"
+            description={
+              running
+                ? "On: changes are saved for this game only. Off: the game uses the default settings."
+                : "Open the plugin from a running game to use per-game profiles."
+            }
+            checked={perGame}
+            disabled={!running}
+            onChange={togglePerGame}
+          />
+        </PanelSectionRow>
         <PanelSectionRow>
           <DropdownItem
             label="Frame multiplier"
@@ -155,41 +211,58 @@ function Content() {
             onChange={(o) => change({ multiplier: Number(o.data) })}
           />
         </PanelSectionRow>
-        <PanelSectionRow>
-          <SliderField
-            label="Flow scale (lower = faster)"
-            value={s.flow_scale}
-            min={0.25}
-            max={1}
-            step={0.05}
-            showValue
-            onChange={(v: number) => change({ flow_scale: v })}
-          />
-        </PanelSectionRow>
-        <PanelSectionRow>
-          <ToggleField
-            label="Performance mode"
-            checked={s.performance_mode}
-            onChange={(v: boolean) => change({ performance_mode: v })}
-          />
-        </PanelSectionRow>
-        <PanelSectionRow>
-          <ToggleField
-            label="FP16"
-            description="Turn off if you see artifacts"
-            checked={s.fp16}
-            onChange={(v: boolean) => change({ fp16: v })}
-          />
-        </PanelSectionRow>
+        {on && (
+          <PanelSectionRow>
+            <SliderField
+              label="Flow scale (lower = faster)"
+              value={s.flow_scale}
+              min={0.25}
+              max={1}
+              step={0.05}
+              showValue
+              onChange={(v: number) => change({ flow_scale: v })}
+            />
+          </PanelSectionRow>
+        )}
+        {on && (
+          <PanelSectionRow>
+            <ToggleField
+              label="Performance mode"
+              checked={s.performance_mode}
+              onChange={(v: boolean) => change({ performance_mode: v })}
+            />
+          </PanelSectionRow>
+        )}
+        {on && (
+          <PanelSectionRow>
+            <ToggleField
+              label="FP16"
+              description="Turn off if you see artifacts"
+              checked={s.fp16}
+              onChange={(v: boolean) => change({ fp16: v })}
+            />
+          </PanelSectionRow>
+        )}
         <PanelSectionRow>
           <DropdownItem
             label="Base FPS limit"
-            description="Added to ~/lsfg (DXVK_FRAME_RATE). Only works for DXVK games (D3D9-11 via Proton)"
+            description="Caps the game's own FPS before frame generation, in any game. With frame generation Off only DXVK games (D3D9-11) are limited"
             rgOptions={BASE_FPS}
             selectedOption={String(s.base_fps)}
             onChange={(o) => change({ base_fps: Number(o.data) })}
           />
         </PanelSectionRow>
+        {hint && <PanelSectionRow>{hint}</PanelSectionRow>}
+        {on && (
+          <PanelSectionRow>
+            <ToggleField
+              label="Timing log"
+              description="Debug: writes frame timings to ~/lsfg-vk-timing.log"
+              checked={s.timing_log}
+              onChange={(v: boolean) => change({ timing_log: v })}
+            />
+          </PanelSectionRow>
+        )}
       </PanelSection>
 
       {msg && (

@@ -1,0 +1,224 @@
+diff --git a/lsfg-vk-backend/src/lsfgvk.cpp b/lsfg-vk-backend/src/lsfgvk.cpp
+index 2cb4dd1..804f8b2 100644
+--- a/lsfg-vk-backend/src/lsfgvk.cpp
++++ b/lsfg-vk-backend/src/lsfgvk.cpp
+@@ -40,6 +40,7 @@
+ #include <unordered_map>
+ #include <utility>
+ #include <vector>
++#include <chrono>
+ 
+ #include <vulkan/vulkan_core.h>
+ 
+@@ -572,11 +573,23 @@ void Instance::scheduleFrames(Context& context) { // NOLINT (static)
+ #endif
+ }
+ 
++// debug timing values read by the layer (LSFGVK_TIMING=1)
++double lsfgvk_dbg_fence_ms = 0.0;   // time blocked waiting for the previous generation to finish
++double lsfgvk_dbg_record_ms = 0.0;  // time recording and submitting this frame's passes
++double lsfgvk_dbg_since_ms = 0.0;   // time between the previous submit and the start of this wait
++static std::chrono::steady_clock::time_point g_dbgLastSubmit{};
++static bool g_dbgHasSubmit = false;
++
+ void Context::scheduleFrames() {
+     // wait for previous pre-pass to complete
++    const auto dbgWaitStart = std::chrono::steady_clock::now();
++    lsfgvk_dbg_since_ms = g_dbgHasSubmit
++        ? std::chrono::duration<double, std::milli>(dbgWaitStart - g_dbgLastSubmit).count() : 0.0;
+     if (this->fidx && !this->cmdbufFence.wait(this->ctx.vk))
+         throw backend::error("Timeout waiting for previous frame to complete");
+     this->cmdbufFence.reset(this->ctx.vk);
++    const auto dbgRecordStart = std::chrono::steady_clock::now();
++    lsfgvk_dbg_fence_ms = std::chrono::duration<double, std::milli>(dbgRecordStart - dbgWaitStart).count();
+ 
+     // schedule pre-pass
+     const auto& cmdbuf = this->cmdbufs.at(0);
+@@ -624,6 +637,10 @@ void Context::scheduleFrames() {
+ 
+     this->idx += this->destImages.size();
+     this->fidx++;
++
++    g_dbgLastSubmit = std::chrono::steady_clock::now();
++    g_dbgHasSubmit = true;
++    lsfgvk_dbg_record_ms = std::chrono::duration<double, std::milli>(g_dbgLastSubmit - dbgRecordStart).count();
+ }
+ 
+ void Instance::closeContext(const Context& context) {
+diff --git a/lsfg-vk-layer/src/swapchain.cpp b/lsfg-vk-layer/src/swapchain.cpp
+index f89777a..e5744ed 100644
+--- a/lsfg-vk-layer/src/swapchain.cpp
++++ b/lsfg-vk-layer/src/swapchain.cpp
+@@ -11,6 +11,10 @@
+ #include "lsfg-vk-common/vulkan/vulkan.hpp"
+ 
+ #include <algorithm>
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++#include <string>
+ #include <cstddef>
+ #include <cstdint>
+ #include <exception>
+@@ -128,16 +132,96 @@ Swapchain::Swapchain(const vk::Vulkan& vk, backend::Instance& backend,
+     }
+ }
+ 
++extern double lsfgvk_dbg_fence_ms;
++extern double lsfgvk_dbg_record_ms;
++extern double lsfgvk_dbg_since_ms;
++
++namespace {
++    // optional frame timing log (LSFGVK_TIMING=1), one line per 60 presented frames
++    using Clock = std::chrono::steady_clock;
++    struct Stages {
++        double sched{0}, copy{0}, passes{0}, acquire{0}, qpresent{0}, orig{0};
++    };
++    struct TimingStats {
++        const bool enabled{std::getenv("LSFGVK_TIMING") != nullptr};
++        Clock::time_point lastEntry{};
++        bool hasLast{false};
++        int n{0}, frames{0};
++        double sumT{0}, maxT{0}, sumP{0}, maxP{0};
++        Stages st{};
++        double bFence{0}, bRecord{0}, bSince{0}, maxBFence{0};
++    };
++    TimingStats g_timing;
++
++    double toMs(Clock::duration d) {
++        return std::chrono::duration<double, std::milli>(d).count();
++    }
++
++    void recordTiming(Clock::time_point entry, const Stages& s) {
++        auto& t = g_timing;
++        const auto now = Clock::now();
++        const double inPresent = toMs(now - entry);
++        if (t.hasLast) {
++            const double interval = toMs(entry - t.lastEntry);
++            t.sumT += interval;
++            t.maxT = std::max(t.maxT, interval);
++            t.n++;
++        }
++        t.lastEntry = entry;
++        t.hasLast = true;
++        t.frames++;
++        t.sumP += inPresent;
++        t.maxP = std::max(t.maxP, inPresent);
++        t.st.sched += s.sched; t.st.copy += s.copy; t.st.passes += s.passes;
++        t.st.acquire += s.acquire; t.st.qpresent += s.qpresent; t.st.orig += s.orig;
++        t.bFence += lsfgvk_dbg_fence_ms;
++        t.bRecord += lsfgvk_dbg_record_ms;
++        t.bSince += lsfgvk_dbg_since_ms;
++        t.maxBFence = std::max(t.maxBFence, lsfgvk_dbg_fence_ms);
++        if (t.n < 60)
++            return;
++
++        const double f = t.frames;
++        const double avgT = t.sumT / t.n;
++        const double avgP = t.sumP / f;
++        std::string path;
++        if (const char* p = std::getenv("LSFGVK_TIMING_LOG"); p && *p)
++            path = p;
++        else if (const char* h = std::getenv("HOME"); h && *h)
++            path = std::string(h) + "/lsfg-vk-timing.log";
++        else
++            path = "/tmp/lsfg-vk-timing.log";
++        if (FILE* fp = std::fopen(path.c_str(), "a")) {
++            std::fprintf(fp,
++                "real_fps=%.1f frame avg=%.1f max=%.1f | game_ms=%.1f | in_present avg=%.1f max=%.1f"
++                " | sched=%.1f [gpu_wait=%.1f (max %.1f) record=%.1f gen_age=%.1f]"
++                " copy=%.1f passes=%.1f [acquire=%.1f qpresent=%.1f] orig=%.1f\n",
++                1000.0 / avgT, avgT, t.maxT, avgT - avgP, avgP, t.maxP,
++                t.st.sched / f, t.bFence / f, t.maxBFence, t.bRecord / f, t.bSince / f,
++                t.st.copy / f, t.st.passes / f, t.st.acquire / f, t.st.qpresent / f, t.st.orig / f);
++            std::fclose(fp);
++        }
++        t.n = 0; t.frames = 0;
++        t.sumT = t.maxT = t.sumP = t.maxP = 0;
++        t.st = Stages{};
++        t.bFence = t.bRecord = t.bSince = t.maxBFence = 0;
++    }
++}
++
+ VkResult Swapchain::present(const vk::Vulkan& vk,
+         VkQueue queue, VkSwapchainKHR swapchain,
+         void* next_chain, uint32_t imageIdx,
+         const std::vector<VkSemaphore>& semaphores) {
++    const auto entryTime = Clock::now();
++    Stages stages{};
+     const auto& swapchainImage = this->info.images.at(imageIdx);
+     const auto& sourceImage = this->sourceImages.at(this->fidx % 2);
+ 
+     // schedule frame generation
+     try {
++        const auto schedStart = Clock::now();
+         this->instance.get().scheduleFrames(this->ctx.get());
++        stages.sched = toMs(Clock::now() - schedStart);
+     } catch (const std::exception& e) {
+         throw ls::error("failed to schedule frames", e);
+     }
+@@ -161,6 +245,7 @@ VkResult Swapchain::present(const vk::Vulkan& vk,
+     }
+ 
+     // wait for completion of previous frame
++    const auto copyStart = Clock::now();
+     if (this->fidx && !this->renderFence->wait(vk, 150ULL * 1000 * 1000))
+         throw ls::vulkan_error(VK_TIMEOUT, "vkWaitForFences() failed");
+     this->renderFence->reset(vk);
+@@ -201,6 +286,8 @@ VkResult Swapchain::present(const vk::Vulkan& vk,
+         semaphores, VK_NULL_HANDLE, 0,
+         {}, this->syncSemaphore->handle(), this->idx++
+     );
++    stages.copy = toMs(Clock::now() - copyStart);
++    const auto passesStart = Clock::now();
+ 
+     for (size_t i = 0; i < this->destinationImages.size(); i++) {
+         auto& pcs = this->postCopySemaphores.at(this->idx % this->postCopySemaphores.size());
+@@ -209,11 +296,13 @@ VkResult Swapchain::present(const vk::Vulkan& vk,
+ 
+         // acquire swapchain image
+         uint32_t aqImageIdx{};
++        const auto acquireStart = Clock::now();
+         auto res = vk.df().AcquireNextImageKHR(vk.dev(), swapchain,
+             UINT64_MAX, pass.acquireSemaphore.handle(),
+             VK_NULL_HANDLE,
+             &aqImageIdx
+         );
++        stages.acquire += toMs(Clock::now() - acquireStart);
+         if (res != VK_SUCCESS && res != VK_SUBOPTIMAL_KHR)
+             throw ls::vulkan_error(res, "vkAcquireNextImageKHR() failed");
+ 
+@@ -278,15 +367,19 @@ VkResult Swapchain::present(const vk::Vulkan& vk,
+             .pSwapchains = &swapchain,
+             .pImageIndices = &aqImageIdx,
+         };
++        const auto qpStart = Clock::now();
+         res = vk.df().QueuePresentKHR(queue,
+             &presentInfo);
++        stages.qpresent += toMs(Clock::now() - qpStart);
+         if (res != VK_SUCCESS && res != VK_SUBOPTIMAL_KHR)
+             throw ls::vulkan_error(res, "vkQueuePresentKHR() failed");
+ 
+         this->idx++;
+     }
++    stages.passes = toMs(Clock::now() - passesStart);
+ 
+     // present original swapchain image
++    const auto origStart = Clock::now();
+     auto& lastPCS = this->postCopySemaphores.at((this->idx - 1) % this->postCopySemaphores.size());
+     const VkPresentInfoKHR presentInfo{
+         .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
+@@ -297,9 +390,13 @@ VkResult Swapchain::present(const vk::Vulkan& vk,
+         .pImageIndices = &imageIdx,
+     };
+     auto res = vk.df().QueuePresentKHR(queue, &presentInfo);
++    stages.orig = toMs(Clock::now() - origStart);
+     if (res != VK_SUCCESS && res != VK_SUBOPTIMAL_KHR)
+         throw ls::vulkan_error(res, "vkQueuePresentKHR() failed");
+ 
++    if (g_timing.enabled)
++        recordTiming(entryTime, stages);
++
+     this->fidx++;
+     return res;
+ }

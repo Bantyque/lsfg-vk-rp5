@@ -3,3 +3,4 @@ dist/
 layer/.build/
 bin/*.so
 *.zip
+__pycache__/

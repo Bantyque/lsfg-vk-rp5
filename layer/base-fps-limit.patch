@@ -1,0 +1,95 @@
+diff --git a/lsfg-vk-layer/src/swapchain.cpp b/lsfg-vk-layer/src/swapchain.cpp
+index e5744ed..3e11238 100644
+--- a/lsfg-vk-layer/src/swapchain.cpp
++++ b/lsfg-vk-layer/src/swapchain.cpp
+@@ -15,6 +15,7 @@
+ #include <cstdio>
+ #include <cstdlib>
+ #include <string>
++#include <thread>
+ #include <cstddef>
+ #include <cstdint>
+ #include <exception>
+@@ -140,7 +141,7 @@ namespace {
+     // optional frame timing log (LSFGVK_TIMING=1), one line per 60 presented frames
+     using Clock = std::chrono::steady_clock;
+     struct Stages {
+-        double sched{0}, copy{0}, passes{0}, acquire{0}, qpresent{0}, orig{0};
++        double sched{0}, copy{0}, passes{0}, acquire{0}, qpresent{0}, orig{0}, limiter{0};
+     };
+     struct TimingStats {
+         const bool enabled{std::getenv("LSFGVK_TIMING") != nullptr};
+@@ -173,7 +174,7 @@ namespace {
+         t.sumP += inPresent;
+         t.maxP = std::max(t.maxP, inPresent);
+         t.st.sched += s.sched; t.st.copy += s.copy; t.st.passes += s.passes;
+-        t.st.acquire += s.acquire; t.st.qpresent += s.qpresent; t.st.orig += s.orig;
++        t.st.acquire += s.acquire; t.st.qpresent += s.qpresent; t.st.orig += s.orig; t.st.limiter += s.limiter;
+         t.bFence += lsfgvk_dbg_fence_ms;
+         t.bRecord += lsfgvk_dbg_record_ms;
+         t.bSince += lsfgvk_dbg_since_ms;
+@@ -193,10 +194,10 @@ namespace {
+             path = "/tmp/lsfg-vk-timing.log";
+         if (FILE* fp = std::fopen(path.c_str(), "a")) {
+             std::fprintf(fp,
+-                "real_fps=%.1f frame avg=%.1f max=%.1f | game_ms=%.1f | in_present avg=%.1f max=%.1f"
++                "real_fps=%.1f frame avg=%.1f max=%.1f | game_ms=%.1f limit_sleep=%.1f | in_present avg=%.1f max=%.1f"
+                 " | sched=%.1f [gpu_wait=%.1f (max %.1f) record=%.1f gen_age=%.1f]"
+                 " copy=%.1f passes=%.1f [acquire=%.1f qpresent=%.1f] orig=%.1f\n",
+-                1000.0 / avgT, avgT, t.maxT, avgT - avgP, avgP, t.maxP,
++                1000.0 / avgT, avgT, t.maxT, avgT - avgP - t.st.limiter / f, t.st.limiter / f, avgP, t.maxP,
+                 t.st.sched / f, t.bFence / f, t.maxBFence, t.bRecord / f, t.bSince / f,
+                 t.st.copy / f, t.st.passes / f, t.st.acquire / f, t.st.qpresent / f, t.st.orig / f);
+             std::fclose(fp);
+@@ -208,12 +209,51 @@ namespace {
+     }
+ }
+ 
++namespace {
++    // optional cap of the game's own frame rate (LSFGVK_BASE_FPS_LIMIT=<fps>), applied before frame generation
++    struct BaseLimiter {
++        std::chrono::steady_clock::duration period{};
++        std::chrono::steady_clock::time_point deadline{};
++        bool started{false};
++
++        BaseLimiter() {
++            if (const char* v = std::getenv("LSFGVK_BASE_FPS_LIMIT")) {
++                const int fps = std::atoi(v);
++                if (fps > 0 && fps <= 1000)
++                    period = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
++                        std::chrono::duration<double>(1.0 / fps));
++            }
++        }
++
++        /// sleeps until the next frame slot, returns the slept time in milliseconds
++        double throttle() {
++            using Clock = std::chrono::steady_clock;
++            if (period.count() <= 0)
++                return 0.0;
++            const auto now = Clock::now();
++            if (!started || now > deadline + period) { // first frame or hitch: resync instead of catching up
++                deadline = now;
++                started = true;
++                return 0.0;
++            }
++            deadline += period;
++            if (now >= deadline)
++                return 0.0;
++            std::this_thread::sleep_until(deadline);
++            return std::chrono::duration<double, std::milli>(deadline - now).count();
++        }
++    };
++    BaseLimiter g_baseLimiter;
++}
++
+ VkResult Swapchain::present(const vk::Vulkan& vk,
+         VkQueue queue, VkSwapchainKHR swapchain,
+         void* next_chain, uint32_t imageIdx,
+         const std::vector<VkSemaphore>& semaphores) {
++    const double limiterMs = g_baseLimiter.throttle();
+     const auto entryTime = Clock::now();
+     Stages stages{};
++    stages.limiter = limiterMs;
+     const auto& swapchainImage = this->info.images.at(imageIdx);
+     const auto& sourceImage = this->sourceImages.at(this->fidx % 2);
+ 

@@ -1,0 +1,5 @@
+node_modules/
+dist/
+layer/.build/
+bin/*.so
+*.zip

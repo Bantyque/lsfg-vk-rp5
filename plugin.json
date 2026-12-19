@@ -1,0 +1,14 @@
+{
+  "name": "LSFG-VK RP5",
+  "author": "Bantyque",
+  "flags": [],
+  "api_version": 1,
+  "publish": {
+    "tags": [
+      "frame generation",
+      "lsfg"
+    ],
+    "description": "Lossless Scaling frame generation (lsfg-vk) for the Retroid Pocket 5 (Snapdragon 865, Turnip).",
+    "image": ""
+  }
+}

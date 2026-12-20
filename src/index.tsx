@@ -205,7 +205,7 @@ function Content() {
         <PanelSectionRow>
           <ToggleField
             label="Apply changes live (experimental)"
-            description="Multiplier, flow scale, performance mode and FPS limit change while the game runs. FP16 and the timing log still need a restart. Restart the game once after switching this."
+            description="Multiplier, flow scale, performance mode and FPS limit change while the game runs. Experimental: on some setups games fail to start with it. FP16 and the timing log need a restart; restart the game once after switching."
             checked={state.live}
             onChange={async (v: boolean) => {
               await setLive(v);

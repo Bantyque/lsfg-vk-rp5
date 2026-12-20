@@ -1,6 +1,6 @@
 # LSFG-VK RP5
 
-[Decky Loader](https://decky.xyz) plugin that adds Lossless Scaling frame generation
+A simple [Decky Loader](https://decky.xyz) plugin that adds Lossless Scaling frame generation
 ([lsfg-vk](https://github.com/PancakeTAS/lsfg-vk)) to the **Retroid Pocket 5**.
 The aarch64 Vulkan layer is bundled, so there is nothing to download or compile on the device.
 
@@ -27,6 +27,12 @@ Set the launch options of each game you want frame generation in to:
 
 (the plugin has a **Copy** button for it). Change the multiplier, flow scale and other options in the plugin panel; they apply on the next game launch.
 
+Like the Steam Quick Access Menu, the panel has a **Use per-game profile** switch (open the plugin from the running game): when it is on, changes are saved for that game only; when it is off, the game uses the default settings.
+
+Settings apply when the game is launched. The experimental **Apply changes live** switch (off by default) makes the layer re-read a small settings file while the game runs, so the multiplier, flow scale, performance mode and FPS limit change without restarting the game (Off turns frame generation into a pass-through). FP16 and the timing log always need a restart.
+
+The optional **Base FPS limit** caps the game's own frame rate before frame generation (for example 20 × 3 = 60 or 30 × 2 = 60 on a 60 Hz screen). It is applied inside the layer, so it works with any game and graphics API (with frame generation set to Off only DXVK games are limited).
+
 ## Build from source
 
 ```bash
@@ -34,7 +40,7 @@ Set the launch options of each game you want frame generation in to:
 ./release.sh       # builds the plugin and creates lsfg-vk-rp5.zip
 ```
 
-The layer is lsfg-vk with small patches in [`layer/`](layer/): one fixes full-screen noise on Turnip, one adds the base FPS limiter, one adds an optional frame timing log, and one adds the live config keys (`base_fps`, `bypass`) (the **Timing log** toggle writes `~/lsfg-vk-timing.log`).
+The layer is lsfg-vk with small patches in [`layer/`](layer/): one fixes full-screen noise on Turnip, one adds the base FPS limiter, one adds an optional frame timing log, and one adds the live settings file (`base_fps`, `bypass`) (the **Timing log** toggle writes `~/lsfg-vk-timing.log`).
 
 ## Credits and license
 

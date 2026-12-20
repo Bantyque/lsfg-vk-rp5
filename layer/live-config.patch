@@ -1,5 +1,5 @@
 diff --git a/lsfg-vk-common/include/lsfg-vk-common/configuration/config.hpp b/lsfg-vk-common/include/lsfg-vk-common/configuration/config.hpp
-index 4581c3e..3cbce43 100644
+index 4581c3e..e0d61d5 100644
 --- a/lsfg-vk-common/include/lsfg-vk-common/configuration/config.hpp
 +++ b/lsfg-vk-common/include/lsfg-vk-common/configuration/config.hpp
 @@ -41,6 +41,10 @@ namespace ls {
@@ -13,11 +13,29 @@ index 4581c3e..3cbce43 100644
      };
  
      /// parsed configuration file
+@@ -102,6 +106,7 @@ namespace ls {
+ 
+         std::filesystem::path path;
+         std::chrono::time_point<std::chrono::file_clock> last_timestamp;
++        std::chrono::time_point<std::chrono::file_clock> live_timestamp; // LSFGVK_LIVE_FILE (environment mode)
+     };
+ 
+     /// find the configuration file in the most common locations
 diff --git a/lsfg-vk-common/src/configuration/config.cpp b/lsfg-vk-common/src/configuration/config.cpp
-index cee5861..457092d 100644
+index cee5861..45b3edf 100644
 --- a/lsfg-vk-common/src/configuration/config.cpp
 +++ b/lsfg-vk-common/src/configuration/config.cpp
-@@ -127,7 +127,9 @@ namespace {
+@@ -4,7 +4,9 @@
+ #include "lsfg-vk-common/helpers/errors.hpp"
+ 
+ #include <cstdint>
++#include <cstdio>
+ #include <cstdlib>
++#include <cstring>
+ #include <exception>
+ #include <filesystem>
+ #include <fstream>
+@@ -127,7 +129,9 @@ namespace {
              .multiplier = tbl["multiplier"].value_or(2U),
              .flow_scale = tbl["flow_scale"].value_or(1.0F),
              .performance_mode = tbl["performance_mode"].value_or(false),
@@ -28,7 +46,7 @@ index cee5861..457092d 100644
          };
  
          if (conf.multiplier <= 1)
-@@ -166,9 +168,13 @@ namespace {
+@@ -166,9 +170,13 @@ namespace {
              .multiplier = 2,
              .flow_scale = 1.0F,
              .performance_mode = false,
@@ -43,6 +61,95 @@ index cee5861..457092d 100644
          const char* gpu = std::getenv("LSFGVK_GPU");
          if (gpu) conf.gpu = std::string(gpu);
          const char* multiplier = std::getenv("LSFGVK_MULTIPLIER");
+@@ -267,12 +275,53 @@ void ConfigFile::write(const std::filesystem::path& path) const {
+     }
+ }
+ 
++namespace {
++    /// apply live overrides (lines of "key=value") from a small file to the environment-mode profile
++    /// keys: multiplier, flow_scale, performance_mode (0/1), base_fps, bypass (0/1)
++    void applyLiveOverrides(GameConf& conf, const char* path) {
++        FILE* fp = std::fopen(path, "r");
++        if (!fp)
++            return;
++        char line[256];
++        while (std::fgets(line, sizeof(line), fp)) {
++            char* eq = std::strchr(line, '=');
++            if (!eq)
++                continue;
++            *eq = '\0';
++            const std::string key(line);
++            const char* val = eq + 1;
++            if (key == "multiplier") {
++                const unsigned long m = std::strtoul(val, nullptr, 10);
++                if (m >= 2 && m <= 16) conf.multiplier = static_cast<size_t>(m);
++            } else if (key == "flow_scale") {
++                const float f = std::strtof(val, nullptr);
++                if (f >= 0.25F && f <= 1.0F) conf.flow_scale = f;
++            } else if (key == "performance_mode") {
++                conf.performance_mode = std::strtoul(val, nullptr, 10) != 0;
++            } else if (key == "base_fps") {
++                conf.base_fps = static_cast<size_t>(std::strtoul(val, nullptr, 10));
++            } else if (key == "bypass") {
++                conf.bypass = std::strtoul(val, nullptr, 10) != 0;
++            }
++        }
++        std::fclose(fp);
++    }
++}
++
+ WatchedConfig::WatchedConfig() : path(findConfigurationFile()) {
+     if (std::getenv("LSFGVK_ENV")) {
+         auto& config = this->configFile;
+         config.global() = parseGlobalConfFromEnv();
+         config.profiles() = { parseGameConfFromEnv() };
+ 
++        // optional live overrides: applied now, and re-read by update() whenever the file changes
++        if (const char* live = std::getenv("LSFGVK_LIVE_FILE"); live && *live) {
++            applyLiveOverrides(config.profiles().front(), live);
++            try {
++                this->live_timestamp = std::filesystem::last_write_time(live);
++            } catch (const std::exception&) {}
++        }
++
+         return;
+     }
+ 
+@@ -280,11 +329,32 @@ WatchedConfig::WatchedConfig() : path(findConfigurationFile()) {
+         ConfigFile::createDefaultConfigFile(this->path);
+ 
+     this->configFile = ConfigFile(this->path);
++
++    // remember the current modification time: without this the very first update() reports a change
++    // and the freshly created swapchain contexts would be destroyed and rebuilt on the first frame
++    try {
++        this->last_timestamp = std::filesystem::last_write_time(this->path);
++    } catch (const std::exception&) {} // reloaded later, once the file is readable
+ }
+ 
+ bool WatchedConfig::update() {
+-    if (std::getenv("LSFGVK_ENV"))
+-        return false;
++    if (std::getenv("LSFGVK_ENV")) {
++        const char* live = std::getenv("LSFGVK_LIVE_FILE");
++        if (!live || !*live)
++            return false;
++
++        try {
++            const auto now = std::filesystem::last_write_time(live);
++            if (now == this->live_timestamp)
++                return false;
++            this->live_timestamp = now;
++        } catch (const std::exception&) {
++            return false; // file temporarily missing
++        }
++
++        applyLiveOverrides(this->configFile.profiles().front(), live);
++        return true;
++    }
+ 
+     const auto now = std::filesystem::last_write_time(this->path);
+     if (now == this->last_timestamp)
 diff --git a/lsfg-vk-layer/src/swapchain.cpp b/lsfg-vk-layer/src/swapchain.cpp
 index 3e11238..a16da6a 100644
 --- a/lsfg-vk-layer/src/swapchain.cpp

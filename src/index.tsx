@@ -1,7 +1,6 @@
 import { callable, definePlugin } from "@decky/api";
 import {
   ButtonItem,
-  DropdownItem,
   PanelSection,
   PanelSectionRow,
   Router,
@@ -23,6 +22,7 @@ type State = {
   installed: boolean;
   layer_available: boolean;
   global: Settings;
+  live: boolean;
   profile: { enabled: boolean; settings: Settings } | null;
   dll: string | null;
 };
@@ -38,22 +38,20 @@ const saveSettings = callable<[scope: string, appid: number | null, name: string
 const setProfileEnabled = callable<[appid: number, name: string, enabled: boolean], boolean>(
   "set_profile_enabled"
 );
+const setLive = callable<[enabled: boolean], boolean>("set_live");
 const diagnose = callable<[], Check[]>("diagnose");
 
 const LAUNCH = "~/lsfg %command%";
-// dropdown keys are strings: a numeric 0 can be treated as "nothing selected"
-const MULTIPLIERS = [
-  { data: "0", label: "Off" },
-  ...["2", "3", "4"].map((m) => ({ data: m, label: `${m}×` })),
-];
-const BASE_FPS = [
-  { data: "0", label: "Off" },
-  { data: "15", label: "15" },
-  { data: "20", label: "20" },
-  { data: "25", label: "25" },
-  { data: "30", label: "30" },
-  { data: "40", label: "40" },
-];
+// slider positions map to these values
+const MULTIPLIER_VALUES = [0, 2, 3, 4]; // 0 = off
+const MULTIPLIER_LABELS = ["Off", "2×", "3×", "4×"];
+const BASE_FPS_VALUES = [0, 15, 20, 25, 30, 40, 60]; // 0 = off
+const BASE_FPS_LABELS = ["Off", "15", "20", "25", "30", "40", "60"];
+const notches = (labels: string[]) => labels.map((label, notchIndex) => ({ notchIndex, label }));
+const nearest = (values: number[], v: number) => {
+  const i = values.indexOf(v);
+  return i >= 0 ? i : 0;
+};
 
 const copyText = async (text: string): Promise<boolean> => {
   try {
@@ -96,6 +94,7 @@ function Content() {
         : "")
     : "";
 
+  const live = state.live;
   const change = (patch: Partial<Settings>) => {
     const next = { ...s, ...patch };
     setState(
@@ -106,7 +105,7 @@ function Content() {
     window.clearTimeout(timer.current);
     timer.current = window.setTimeout(async () => {
       await saveSettings(perGame ? "game" : "global", appid, running ? running.name : "", next);
-      setMsg("Saved. Applies on next game launch.");
+      setMsg(live ? "Applied live." : "Saved. Applies on next game launch.");
     }, 400);
   };
 
@@ -204,11 +203,28 @@ function Content() {
           />
         </PanelSectionRow>
         <PanelSectionRow>
-          <DropdownItem
+          <ToggleField
+            label="Apply changes live (experimental)"
+            description="Multiplier, flow scale, performance mode and FPS limit change while the game runs. FP16 and the timing log still need a restart. Restart the game once after switching this."
+            checked={state.live}
+            onChange={async (v: boolean) => {
+              await setLive(v);
+              await refresh();
+              setMsg(v ? "Live mode on. Restart the game once." : "Live mode off: settings apply at game launch.");
+            }}
+          />
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <SliderField
             label="Frame multiplier"
-            rgOptions={MULTIPLIERS}
-            selectedOption={String(s.multiplier)}
-            onChange={(o) => change({ multiplier: Number(o.data) })}
+            value={nearest(MULTIPLIER_VALUES, s.multiplier)}
+            min={0}
+            max={MULTIPLIER_VALUES.length - 1}
+            step={1}
+            notchCount={MULTIPLIER_VALUES.length}
+            notchLabels={notches(MULTIPLIER_LABELS)}
+            notchTicksVisible
+            onChange={(i: number) => change({ multiplier: MULTIPLIER_VALUES[i] })}
           />
         </PanelSectionRow>
         {on && (
@@ -244,12 +260,17 @@ function Content() {
           </PanelSectionRow>
         )}
         <PanelSectionRow>
-          <DropdownItem
+          <SliderField
             label="Base FPS limit"
-            description="Caps the game's own FPS before frame generation, in any game. With frame generation Off only DXVK games (D3D9-11) are limited"
-            rgOptions={BASE_FPS}
-            selectedOption={String(s.base_fps)}
-            onChange={(o) => change({ base_fps: Number(o.data) })}
+            description="Caps the game's own FPS before frame generation, in any game."
+            value={nearest(BASE_FPS_VALUES, s.base_fps)}
+            min={0}
+            max={BASE_FPS_VALUES.length - 1}
+            step={1}
+            notchCount={BASE_FPS_VALUES.length}
+            notchLabels={notches(BASE_FPS_LABELS)}
+            notchTicksVisible
+            onChange={(i: number) => change({ base_fps: BASE_FPS_VALUES[i] })}
           />
         </PanelSectionRow>
         {hint && <PanelSectionRow>{hint}</PanelSectionRow>}

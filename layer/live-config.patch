@@ -1,0 +1,122 @@
+diff --git a/lsfg-vk-common/include/lsfg-vk-common/configuration/config.hpp b/lsfg-vk-common/include/lsfg-vk-common/configuration/config.hpp
+index 4581c3e..3cbce43 100644
+--- a/lsfg-vk-common/include/lsfg-vk-common/configuration/config.hpp
++++ b/lsfg-vk-common/include/lsfg-vk-common/configuration/config.hpp
+@@ -41,6 +41,10 @@ namespace ls {
+         bool performance_mode{false};
+         /// pacing method
+         Pacing pacing{Pacing::None};
++        /// cap of the game's own frame rate before frame generation (0 = off)
++        size_t base_fps{0};
++        /// pass frames through unchanged, without frame generation
++        bool bypass{false};
+     };
+ 
+     /// parsed configuration file
+diff --git a/lsfg-vk-common/src/configuration/config.cpp b/lsfg-vk-common/src/configuration/config.cpp
+index cee5861..457092d 100644
+--- a/lsfg-vk-common/src/configuration/config.cpp
++++ b/lsfg-vk-common/src/configuration/config.cpp
+@@ -127,7 +127,9 @@ namespace {
+             .multiplier = tbl["multiplier"].value_or(2U),
+             .flow_scale = tbl["flow_scale"].value_or(1.0F),
+             .performance_mode = tbl["performance_mode"].value_or(false),
+-            .pacing = parcingFromString(tbl["pacing"].value_or<std::string>("none"))
++            .pacing = parcingFromString(tbl["pacing"].value_or<std::string>("none")),
++            .base_fps = tbl["base_fps"].value_or(0U),
++            .bypass = tbl["bypass"].value_or(false)
+         };
+ 
+         if (conf.multiplier <= 1)
+@@ -166,9 +168,13 @@ namespace {
+             .multiplier = 2,
+             .flow_scale = 1.0F,
+             .performance_mode = false,
+-            .pacing = Pacing::None
++            .pacing = Pacing::None,
++            .base_fps = 0,
++            .bypass = false
+         };
+ 
++        const char* base_fps = std::getenv("LSFGVK_BASE_FPS_LIMIT");
++        if (base_fps) conf.base_fps = static_cast<size_t>(std::stoul(base_fps));
+         const char* gpu = std::getenv("LSFGVK_GPU");
+         if (gpu) conf.gpu = std::string(gpu);
+         const char* multiplier = std::getenv("LSFGVK_MULTIPLIER");
+diff --git a/lsfg-vk-layer/src/swapchain.cpp b/lsfg-vk-layer/src/swapchain.cpp
+index 3e11238..a16da6a 100644
+--- a/lsfg-vk-layer/src/swapchain.cpp
++++ b/lsfg-vk-layer/src/swapchain.cpp
+@@ -71,10 +71,13 @@ void layer::context_ModifySwapchainCreateInfo(const ls::GameConf& profile, uint3
+     }
+ }
+ 
++void configureBaseLimiter(size_t fps); // defined below, next to the limiter
++
+ Swapchain::Swapchain(const vk::Vulkan& vk, backend::Instance& backend,
+             ls::GameConf profile, SwapchainInfo info) :
+         instance(backend),
+         profile(std::move(profile)), info(std::move(info)) {
++    configureBaseLimiter(this->profile.base_fps);
+     const VkExtent2D extent = this->info.extent;
+     const bool hdr = this->info.format > 57;
+ 
+@@ -210,19 +213,20 @@ namespace {
+ }
+ 
+ namespace {
+-    // optional cap of the game's own frame rate (LSFGVK_BASE_FPS_LIMIT=<fps>), applied before frame generation
++    // optional cap of the game's own frame rate (profile key base_fps / LSFGVK_BASE_FPS_LIMIT), applied before frame generation
+     struct BaseLimiter {
+         std::chrono::steady_clock::duration period{};
+         std::chrono::steady_clock::time_point deadline{};
+         bool started{false};
+ 
+-        BaseLimiter() {
+-            if (const char* v = std::getenv("LSFGVK_BASE_FPS_LIMIT")) {
+-                const int fps = std::atoi(v);
+-                if (fps > 0 && fps <= 1000)
+-                    period = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+-                        std::chrono::duration<double>(1.0 / fps));
+-            }
++        /// set the frame rate cap (0 = off); called whenever a swapchain context is (re)created
++        void configure(size_t fps) {
++            started = false;
++            if (fps > 0 && fps <= 1000)
++                period = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
++                    std::chrono::duration<double>(1.0 / static_cast<double>(fps)));
++            else
++                period = {};
+         }
+ 
+         /// sleeps until the next frame slot, returns the slept time in milliseconds
+@@ -246,11 +250,29 @@ namespace {
+     BaseLimiter g_baseLimiter;
+ }
+ 
++void configureBaseLimiter(size_t fps) {
++    g_baseLimiter.configure(fps);
++}
++
+ VkResult Swapchain::present(const vk::Vulkan& vk,
+         VkQueue queue, VkSwapchainKHR swapchain,
+         void* next_chain, uint32_t imageIdx,
+         const std::vector<VkSemaphore>& semaphores) {
+     const double limiterMs = g_baseLimiter.throttle();
++
++    if (this->profile.bypass) { // frame generation off: present the game's own frame unchanged
++        const VkPresentInfoKHR passthrough{
++            .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
++            .pNext = next_chain,
++            .waitSemaphoreCount = static_cast<uint32_t>(semaphores.size()),
++            .pWaitSemaphores = semaphores.data(),
++            .swapchainCount = 1,
++            .pSwapchains = &swapchain,
++            .pImageIndices = &imageIdx
++        };
++        return vk.df().QueuePresentKHR(queue, &passthrough);
++    }
++
+     const auto entryTime = Clock::now();
+     Stages stages{};
+     stages.limiter = limiterMs;

@@ -16,6 +16,7 @@ git checkout "$LSFG_VK_COMMIT"
 git apply "$here/ubwc-storage.patch"
 git apply "$here/timing-log.patch"
 git apply "$here/base-fps-limit.patch"
+git apply "$here/live-config.patch"
 
 cmake -S . -B build -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
